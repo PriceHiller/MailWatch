@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from typing import cast, final
 
 from imap_tools import MailBox, MailMessage
@@ -38,6 +39,7 @@ class _FakeMessage:
         self.from_ = from_
         self.uid = uid
         self.subject = "A Forgejo notification"
+        self.date = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _context(
@@ -59,7 +61,7 @@ def test_matching_message_creates_subscribes_and_moves() -> None:
 
     result = ForgejoRule()(context)
 
-    assert result is RuleResult.CONTINUE
+    assert result is RuleResult.STOP
     assert mailbox.folder.actions == [
         ("exists", "Forgejo", None),
         ("create", "Forgejo", None),
@@ -68,15 +70,13 @@ def test_matching_message_creates_subscribes_and_moves() -> None:
     assert mailbox.actions == [("move", "42", "Forgejo")]
 
 
-def test_existing_folder_is_subscribed_before_move() -> None:
+def test_existing_folder_subscription_is_left_alone() -> None:
     context, mailbox = _context(folder_exists=True)
 
-    _ = ForgejoRule()(context)
+    result = ForgejoRule()(context)
 
-    assert mailbox.folder.actions == [
-        ("exists", "Forgejo", None),
-        ("subscribe", "Forgejo", True),
-    ]
+    assert result is RuleResult.STOP
+    assert mailbox.folder.actions == [("exists", "Forgejo", None)]
     assert mailbox.actions == [("move", "42", "Forgejo")]
 
 
