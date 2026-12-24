@@ -15,6 +15,9 @@ JUNK_FLAG = "$Junk"
 
 
 def matches_junk(message: MailMessage) -> bool:
+    if "favero.com@pricehiller.com" in message.to and "favero" not in message.from_:
+        return True
+
     if "@gmail.com" not in message.from_:
         return False
 
