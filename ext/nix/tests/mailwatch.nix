@@ -74,7 +74,7 @@ let
 
     machine.succeed("send-ham")
     machine.wait_until_succeeds(
-        'test "$(${doveadm} search -u alice mailbox INBOX | wc -l)" -eq 1',
+        r'test "$(${doveadm} search -u alice mailbox INBOX unseen keyword \$MailWatchProcessed | wc -l)" -eq 1',
         timeout=datetime.timedelta(seconds=120),
     )
 
@@ -93,7 +93,7 @@ let
         timeout=datetime.timedelta(seconds=120),
     )
     machine.wait_until_succeeds(
-        'test "$(${doveadm} search -u alice mailbox Forgejo | wc -l)" -eq 1',
+        'test "$(${doveadm} search -u alice mailbox Forgejo unseen | wc -l)" -eq 1',
         timeout=datetime.timedelta(seconds=120),
     )
     machine.succeed(

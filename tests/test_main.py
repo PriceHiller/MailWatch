@@ -53,7 +53,8 @@ class _FakeMailBox:
     def logout(self) -> None:
         type(self).closed = True
 
-    def fetch(self, _criteria: object) -> list[object]:
+    def fetch(self, _criteria: object, *, mark_seen: bool = True) -> list[object]:
+        _ = mark_seen
         return []
 
     @property

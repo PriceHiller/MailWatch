@@ -52,6 +52,7 @@ class _FakeMessage:
     ) -> None:
         self.subject = subject
         self.uid = uid
+        self.flags: set[str] = set()
         self.to = to
         self.size = size
         self.date = datetime.datetime(2026, 9, 19, 12, 0)
@@ -61,6 +62,7 @@ class _FakeMessage:
 class _FakeMailBox:
     def __init__(self, messages: list[_FakeMessage]) -> None:
         self._messages = messages
+        self.client = SimpleNamespace(uid=self._store)
         self.idle = _FakeIdle([b"* 1 EXISTS"])
         self.login_args: tuple[str, str, str | None] | None = None
         self.closed = False
@@ -77,11 +79,28 @@ class _FakeMailBox:
     def logout(self) -> None:
         self.closed = True
 
-    def fetch(self, criteria: object) -> list[_FakeMessage]:
-        _ = criteria
+    def fetch(self, criteria: object, *, mark_seen: bool = True) -> list[_FakeMessage]:
         self.fetches += 1
-        messages, self._messages = self._messages, []
+        query = str(criteria)
+        messages: list[_FakeMessage] = []
+        for message in self._messages:
+            if "UNSEEN" in query and r"\Seen" in message.flags:
+                continue
+            if any(f"UNKEYWORD {flag}" in query for flag in message.flags):
+                continue
+            if mark_seen:
+                message.flags.add(r"\Seen")
+            messages.append(message)
         return messages
+
+    def _store(
+        self, command: str, uid: str, operation: str, flags: str
+    ) -> tuple[str, list[bytes]]:
+        assert command == "STORE"
+        assert operation in ("+FLAGS", "+FLAGS.SILENT")
+        message = next(m for m in self._messages if m.uid == uid)
+        message.flags.update(flags.strip("()").split())
+        return "OK", []
 
 
 @final
@@ -138,30 +157,84 @@ def test_handle_mailbox_runs_rules_in_order() -> None:
     assert calls == ["first", "second"]
 
 
-def test_handle_mailbox_stops_after_stop_result() -> None:
+def test_processed_mail_stays_unread_and_is_skipped_after_restart() -> None:
+    message = _FakeMessage("Hello", "1")
+    message.flags.add("personal")
+    read = _FakeMessage("Already read", "2")
+    read.flags.add(r"\Seen")
     calls: list[str] = []
-    mailbox = _FakeMailBox([_FakeMessage("Hello", "1")])
+    rule = _RecordingRule("checked", RuleResult.CONTINUE, calls)
+
+    _run(_FakeMailBox([message, read]), [rule])
+    _run(_FakeMailBox([message, read]), [rule])
+
+    assert message.flags == {"personal", "$MailWatchProcessed"}
+    assert read.flags == {r"\Seen"}
+    assert calls == ["checked"]
+
+
+def test_rejected_keyword_retries_after_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = _FakeMessage("Hello", "1")
+    first = _FakeMailBox([message])
+    second = _FakeMailBox([message])
+    clients = iter([first, second])
+    sleeps: list[int] = []
+
+    def reject(*_args: str) -> tuple[str, list[bytes]]:
+        return "NO", [b"try again"]
+
+    def connect(**_kwargs: object) -> _FakeMailBox:
+        return next(clients)
+
+    monkeypatch.setattr(first.client, "uid", reject)
+    monkeypatch.setattr(handler_module, "MailBox", connect)
+    monkeypatch.setattr("mailwatch.handler.handler.time.sleep", sleeps.append)
+
+    with pytest.raises(_Stop):
+        handle_mailbox(MailBoxConfig("h"), LoginConfig("u", "p"), [])
+
+    assert sleeps == [30]
+    assert message.flags == {"$MailWatchProcessed"}
+
+
+def test_handle_mailbox_stops_after_stop_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    message = _FakeMessage("Hello", "1")
+    mailbox = _FakeMailBox([message])
     rules = [
         _RecordingRule("stop", RuleResult.STOP, calls),
         _RecordingRule("after", RuleResult.CONTINUE, calls),
     ]
 
+    def stop(timeout: float) -> list[bytes]:
+        _ = timeout
+        raise _Stop
+
+    monkeypatch.setattr(mailbox.idle, "poll", stop)
     _run(mailbox, rules)
 
     assert calls == ["stop"]
+    assert message.flags == set()
 
 
 def test_handle_mailbox_logs_rule_failure_and_continues(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     calls: list[str] = []
-    mailbox = _FakeMailBox([_FakeMessage("Hello", "1")])
+    message = _FakeMessage("Hello", "1")
+    mailbox = _FakeMailBox([message])
     rules = [_RaisingRule(), _RecordingRule("after", RuleResult.CONTINUE, calls)]
 
     with caplog.at_level(logging.ERROR):
         _run(mailbox, rules)
 
-    assert calls == ["after"]
+    # The next pass retries the failed message, even if a later rule succeeded.
+    assert calls == ["after", "after"]
+    assert message.flags == set()
     record = next(r for r in caplog.records if r.getMessage() == "Rule failed")
     logged = cast("dict[str, object]", getattr(record, "context", None))
     assert logged["rule"] == "_RaisingRule"
@@ -328,9 +401,9 @@ def test_shutdown_survives_cleanup_errors(
 
     monkeypatch.setattr(mailbox, "logout", fail_cleanup)
     monkeypatch.setattr(
-        mailbox,
-        "client",
-        SimpleNamespace(shutdown=lambda: shutdowns.append(True)),
+        mailbox.client,
+        "shutdown",
+        lambda: shutdowns.append(True),
         raising=False,
     )
     monkeypatch.setattr(handler_module, "MailBox", lambda **_kwargs: mailbox)

@@ -4,7 +4,7 @@ import time
 from collections.abc import Sequence
 
 from imap_tools import AND, MailBox
-from imap_tools.errors import UnexpectedCommandStatusError
+from imap_tools.errors import MailboxFlagError, UnexpectedCommandStatusError
 
 from mailwatch.config import LoginConfig, MailBoxConfig
 from mailwatch.errors import ShutdownRequested
@@ -13,6 +13,7 @@ from mailwatch.rules import MessageContext, Rule, RuleResult
 logger = logging.getLogger(__name__)
 
 INBOX_FOLDER = "INBOX"
+PROCESSED_KEYWORD = "$MailWatchProcessed"
 IDLE_TIMEOUT_SECONDS = 3 * 60
 SOCKET_TIMEOUT_SECONDS = 60
 RECONNECT_INTERVAL_SECONDS = 29 * 60
@@ -107,7 +108,9 @@ def _close_mailbox(mailbox: MailBox) -> None:
 
 
 def _process_messages(mailbox: MailBox, rules: Sequence[Rule]) -> None:
-    for msg in mailbox.fetch(AND(seen=False)):
+    # Preserve unread state so clients can notify even after a move.
+    pending = AND(seen=False, no_keyword=PROCESSED_KEYWORD)
+    for msg in mailbox.fetch(pending, mark_seen=False):
         logger.info(
             "Received message",
             extra={
@@ -123,6 +126,7 @@ def _process_messages(mailbox: MailBox, rules: Sequence[Rule]) -> None:
 
 
 def _apply_rules(context: MessageContext, rules: Sequence[Rule]) -> None:
+    failed = False
     for rule in rules:
         try:
             result = rule(context)
@@ -131,10 +135,23 @@ def _apply_rules(context: MessageContext, rules: Sequence[Rule]) -> None:
         except CONNECTION_ERRORS:
             raise
         except Exception:
+            failed = True
             logger.exception(
                 "Rule failed",
                 extra={"context": {"rule": rule.name, "uid": context.message.uid}},
             )
             continue
         if result is RuleResult.STOP:
-            break
+            # Moving a message invalidates its INBOX UID.
+            return
+
+    uid = context.message.uid
+    if failed or not uid:
+        return
+
+    # MailBox.flag() also EXPUNGEs unrelated messages marked for deletion.
+    response = context.mailbox.client.uid(
+        "STORE", uid, "+FLAGS.SILENT", f"({PROCESSED_KEYWORD})"
+    )
+    if response[0] != "OK":
+        raise MailboxFlagError(response, "OK")
